@@ -1,7 +1,33 @@
 import express from "express";
+import crypto from "crypto";
 
 const app = express();
 app.use(express.json({ limit: "15mb" }));
+
+// Stateless HMAC-signed tokens — survive across serverless cold starts
+const SECRET = process.env.SESSION_SECRET || "lyceum-demo-secret-2026";
+
+function createToken(userId: string): string {
+  const payload = Buffer.from(JSON.stringify({ userId, exp: Date.now() + 24 * 60 * 60 * 1000 })).toString("base64url");
+  const sig = crypto.createHmac("sha256", SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyToken(token: string): string | null {
+  const dot = token.lastIndexOf(".");
+  if (dot === -1) return null;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = crypto.createHmac("sha256", SECRET).update(payload).digest("base64url");
+  if (sig !== expected) return null;
+  try {
+    const { userId, exp } = JSON.parse(Buffer.from(payload, "base64url").toString());
+    if (Date.now() > exp) return null;
+    return userId;
+  } catch {
+    return null;
+  }
+}
 
 const INITIAL_DATABASE = {
   users: [
@@ -86,15 +112,14 @@ const INITIAL_DATABASE = {
 
 // In-memory DB (resets on cold start — acceptable for demo)
 let db: any = JSON.parse(JSON.stringify(INITIAL_DATABASE));
-let activeSessions: { [token: string]: string } = {};
 
 const requireAuth = (req: express.Request, res: express.Response, next: express.NextFunction) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ error: "Access denied. Valid authorization header required." });
   }
-  const token = authHeader.substring(7);
-  if (!activeSessions[token]) {
+  const userId = verifyToken(authHeader.substring(7));
+  if (!userId) {
     return res.status(401).json({ error: "Invalid or expired admin session." });
   }
   next();
@@ -105,18 +130,14 @@ app.post("/api/auth/login", (req, res) => {
   const { username, password } = req.body;
   const user = db.users.find((u: any) => u.username === username);
   if (user && user.passwordHash === password) {
-    const token = `token-${Math.random().toString(36).substr(2)}-${Date.now()}`;
-    activeSessions[token] = user.id;
+    const token = createToken(user.id);
     return res.json({ token, user: { id: user.id, username: user.username, name: user.name } });
   }
   return res.status(401).json({ error: "Invalid username or password. Try admin/admin123" });
 });
 
-app.post("/api/auth/logout", (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    delete activeSessions[authHeader.substring(7)];
-  }
+app.post("/api/auth/logout", (_req, res) => {
+  // Stateless tokens — client just discards the token
   res.json({ success: true });
 });
 
@@ -125,8 +146,7 @@ app.get("/api/auth/me", (req, res) => {
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ error: "No session active" });
   }
-  const token = authHeader.substring(7);
-  const userId = activeSessions[token];
+  const userId = verifyToken(authHeader.substring(7));
   if (!userId) return res.status(401).json({ error: "Expired session" });
   const user = db.users.find((u: any) => u.id === userId);
   if (!user) return res.status(401).json({ error: "User not found" });
